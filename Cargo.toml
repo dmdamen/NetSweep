@@ -1,0 +1,11 @@
+[package]
+name = "netsweep"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-only"
+description = "List the IP address, MAC address and name of every device on the local network"
+
+[dependencies]
+# Safe access to SO_BINDTODEVICE, which the standard library lacks.
+socket2 = { version = "0.6", features = ["all"] }

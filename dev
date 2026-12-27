@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Run development commands inside the Podman dev container.
+#
+#   ./dev image      build (or rebuild) the dev image
+#   ./dev test       run all tests
+#   ./dev cov        run tests with coverage; fails below 95% line coverage
+#   ./dev lint       rustfmt check + clippy (warnings are errors)
+#   ./dev check      lint + cov + mutants on the diff  (run before every commit)
+#   ./dev mutants [FILE...]  mutation-test everything (or just FILE...): every
+#                    surviving mutant is code no test guards
+#   ./dev mutants --diff     the same, for the lines changed since HEAD
+#   ./dev run [ARGS...]        run netsweep in the container (sees only the container's network)
+#   ./dev run-local [ARGS...]  build in the container, run natively on this machine
+#   ./dev install    build in the container, install to ~/.local/bin/netsweep
+#   ./dev uninstall  remove ~/.local/bin/netsweep
+#   ./dev shell      interactive shell in the container
+#   ./dev cargo ...  any cargo command
+set -euo pipefail
+
+IMAGE=localhost/netsweep-dev:latest
+COVERAGE_MIN=95
+# main.rs only reads the arguments and calls into the library.
+COVERAGE_IGNORE='src/main\.rs$'
+
+cd "$(dirname "$0")"
+
+run() {
+  local tty=()
+  [[ -t 0 && -t 1 ]] && tty=(-it)
+  podman image exists "$IMAGE" || build_image
+  podman run --rm --init "${tty[@]}" \
+    -v "$PWD":/app:z \
+    -v netsweep-cargo:/usr/local/cargo/registry \
+    -e CARGO_TERM_COLOR=always \
+    "$IMAGE" "$@"
+}
+
+build_image() {
+  podman build -t "$IMAGE" -f Containerfile .
+}
+
+lint() {
+  run cargo fmt --all --check
+  run cargo clippy --all-targets -- -D warnings
+}
+
+cov() {
+  run cargo llvm-cov --all-targets --ignore-filename-regex "$COVERAGE_IGNORE" \
+    --fail-under-lines "$COVERAGE_MIN" "$@"
+}
+
+# cargo-mutants breaks the code one small change at a time and fails if the
+# tests still pass. Results land in target/mutants.out. A timeout is a planted
+# bug that made a test hang: the tests did not pass, so it counts as caught
+# (cargo-mutants exits 3 when timeouts were the only trouble).
+mutants() {
+  local args=() status=0 file
+  if [[ ${1:-} == --diff ]]; then
+    mkdir -p target
+    { if git rev-parse -q --verify HEAD >/dev/null; then git diff HEAD -- src; fi
+      git ls-files --others --exclude-standard -- src | while read -r file; do
+        git diff --no-index /dev/null "$file" || true
+      done; } > target/mutants.diff
+    if [[ ! -s target/mutants.diff ]]; then
+      echo "mutants: no changes under src/ since HEAD"
+      return
+    fi
+    args=(--in-diff target/mutants.diff)
+  else
+    for file in "$@"; do args+=(--file "$file"); done
+  fi
+  run cargo mutants --output target --no-shuffle -j4 "${args[@]}" || status=$?
+  [[ $status == 3 ]] && return 0
+  return "$status"
+}
+
+cmd=${1:-help}
+shift || true
+
+case "$cmd" in
+  image)     build_image ;;
+  test)      run cargo test "$@" ;;
+  cov)       cov "$@" ;;
+  lint)      lint ;;
+  check)     lint; cov; mutants --diff ;;
+  mutants)   mutants "$@" ;;
+  run)       run cargo run -q -- "$@" ;;
+  run-local) run cargo build --release; exec target/release/netsweep "$@" ;;
+  install)
+    run cargo build --release
+    install -Dm755 target/release/netsweep "$HOME/.local/bin/netsweep"
+    echo "Installed ~/.local/bin/netsweep"
+    ;;
+  uninstall) rm -f "$HOME/.local/bin/netsweep"; echo "Removed ~/.local/bin/netsweep" ;;
+  shell)     run bash ;;
+  cargo)     run cargo "$@" ;;
+  *)         awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

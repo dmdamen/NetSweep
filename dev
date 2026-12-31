@@ -70,7 +70,8 @@ mutants() {
     for file in "$@"; do args+=(--file "$file"); done
   fi
   run cargo mutants --output target --no-shuffle -j4 "${args[@]}" || status=$?
-  [[ $status == 3 ]] && return 0
+  # It also exits 3 when mutants survived besides the timeouts.
+  [[ $status == 3 && ! -s target/mutants.out/missed.txt ]] && return 0
   return "$status"
 }
 
